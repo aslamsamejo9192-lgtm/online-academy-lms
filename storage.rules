@@ -1,0 +1,60 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Roles live in the users/{uid} document (see firestore.rules).
+    function role() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && role() == 'admin';
+    }
+
+    function isInstructor() {
+      return isSignedIn() && role() == 'instructor';
+    }
+
+    function isCourseOwner(courseId) {
+      return isSignedIn()
+        && firestore.get(/databases/(default)/documents/courses/$(courseId)).data.instructorId == request.auth.uid;
+    }
+
+    // 50 MB per file.
+    function underLimit() {
+      return request.resource.size < 50 * 1024 * 1024;
+    }
+
+    // Course files (videos, PDFs, images) under courses/{courseId}/...
+    // Any signed-in user may read them; the Firestore `materials` doc
+    // still controls who may SEE the file listed for a course.
+    match /courses/{courseId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if underLimit() && (isAdmin() || isCourseOwner(courseId));
+      allow delete: if isAdmin() || isCourseOwner(courseId);
+    }
+
+    // Shared material uploads under materials/...
+    match /materials/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if underLimit() && (isAdmin() || isInstructor());
+      allow delete: if isAdmin() || isInstructor();
+    }
+
+    // Profile avatars — each user writes only under their own uid.
+    match /avatars/{uid}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && request.auth.uid == uid && underLimit();
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Nothing else is readable or writable.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

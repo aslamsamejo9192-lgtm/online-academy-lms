@@ -1,0 +1,328 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------
+    // Roles live in the users/{uid} document (a plain Firestore field,
+    // NOT a Firebase Auth custom claim — see README.md limitations).
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function getRole() {
+      // Defensive: a signed-in user whose users doc is missing gets ''.
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '')
+        : '';
+    }
+
+    function isAdmin() {
+      return isSignedIn() && getRole() == 'admin';
+    }
+
+    function isInstructor() {
+      return isSignedIn() && getRole() == 'instructor';
+    }
+
+    function getCourse(courseId) {
+      return get(/databases/$(database)/documents/courses/$(courseId)).data;
+    }
+
+    // Null-safe: a missing/empty courseId or a missing course doc is false,
+    // never an evaluation error.
+    function isCoursePublished(courseId) {
+      return courseId is string && courseId != ''
+        && getCourse(courseId) != null
+        && getCourse(courseId).get('isPublished', false) == true;
+    }
+
+    // The instructor who owns a course.
+    function isCourseOwner(courseId) {
+      return isSignedIn() && courseId is string && courseId != ''
+        && getCourse(courseId) != null
+        && getCourse(courseId).get('instructorId', '') == request.auth.uid;
+    }
+
+    // Enrollment docs use the composite id "{uid}_{courseId}".
+    function isEnrolled(courseId) {
+      return isSignedIn() && courseId is string && courseId != ''
+        && exists(/databases/$(database)/documents/enrollments/$(request.auth.uid + '_' + courseId));
+    }
+
+    // An exam attempt exists for this student+exam, in progress OR
+    // submitted. Attempt docs use the id "{uid}_{examId}". The ExamRunner
+    // creates this doc BEFORE it reads the exam's questions, and a
+    // submitted attempt keeps question reads open for post-submit review.
+    function hasAttempt(examId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/examAttempts/$(request.auth.uid + '_' + examId))
+        && get(/databases/$(database)/documents/examAttempts/$(request.auth.uid + '_' + examId)).data.status in ['in-progress', 'submitted'];
+    }
+
+    // ---------------------------------------------------------------
+    // users — profile docs, id = Firebase Auth uid
+    // ---------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isSignedIn()
+        && (request.auth.uid == userId || isAdmin() || isInstructor());
+      // New accounts may only create their OWN doc, with role 'student'.
+      allow create: if isSignedIn()
+        && (request.auth.uid == userId || isAdmin())
+        && request.resource.data.uid == userId
+        && request.resource.data.role == 'student';
+      // Users may edit their own profile but never their own role;
+      // only an admin may change a role.
+      allow update: if isAdmin()
+        || (isSignedIn() && request.auth.uid == userId
+            && request.resource.data.role == resource.data.role);
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // students — student profile records, id = uid
+    // ---------------------------------------------------------------
+    match /students/{studentId} {
+      allow read: if isSignedIn()
+        && (request.auth.uid == studentId || isAdmin() || isInstructor());
+      allow create, update: if isSignedIn()
+        && (request.auth.uid == studentId || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // instructors — public profiles (shown on the Teachers page)
+    // ---------------------------------------------------------------
+    match /instructors/{instructorId} {
+      allow read: if true;
+      allow create, update: if isSignedIn()
+        && (request.auth.uid == instructorId || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // categories
+    // ---------------------------------------------------------------
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // courses — published courses are public; drafts are owner/admin only
+    // ---------------------------------------------------------------
+    match /courses/{courseId} {
+      allow read: if resource.data.isPublished == true
+        || isAdmin()
+        || (isSignedIn() && resource.data.instructorId == request.auth.uid)
+        || (isSignedIn() && isEnrolled(courseId));
+      allow create: if isAdmin()
+        || (isInstructor() && request.resource.data.instructorId == request.auth.uid);
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && resource.data.instructorId == request.auth.uid);
+    }
+
+    // ---------------------------------------------------------------
+    // lessons — readable when their course is published or the
+    // reader is enrolled / the owner / an admin
+    // ---------------------------------------------------------------
+    match /lessons/{lessonId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.get('instructorId', '') == request.auth.uid)
+        || (isSignedIn() && isEnrolled(resource.data.get('courseId', '')))
+        || isCoursePublished(resource.data.get('courseId', ''));
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId));
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+    }
+
+    // ---------------------------------------------------------------
+    // enrollments — id "{uid}_{courseId}"
+    // ---------------------------------------------------------------
+    match /enrollments/{enrollmentId} {
+      allow read: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid
+            || isAdmin()
+            || isCourseOwner(resource.data.courseId));
+      allow create: if isSignedIn()
+        && request.resource.data.studentId == request.auth.uid;
+      // The student may update ONLY their own progress fields (lesson
+      // completion tracking); the course owner / admin may update the rest
+      // (e.g. paymentStatus on verification).
+      allow update: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId))
+        || (isSignedIn() && resource.data.studentId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['completedLessonIds', 'progress', 'status']));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // materials — course files (PDFs, notes). Free material of a
+    // published course is public; the rest needs enrollment.
+    // ---------------------------------------------------------------
+    match /materials/{materialId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.get('instructorId', '') == request.auth.uid)
+        || (isSignedIn() && isEnrolled(resource.data.get('courseId', '')))
+        || (resource.data.get('isFree', false) == true
+            && isCoursePublished(resource.data.get('courseId', '')));
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId));
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+    }
+
+    // ---------------------------------------------------------------
+    // exams
+    // ---------------------------------------------------------------
+    match /exams/{examId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.get('instructorId', '') == request.auth.uid)
+        || (isSignedIn() && isEnrolled(resource.data.get('courseId', '')))
+        || isCoursePublished(resource.data.get('courseId', ''))
+        // A published general exam (no course linked) is open to students.
+        || (isSignedIn() && resource.data.get('courseId', '') == ''
+            && resource.data.get('isPublished', false) == true);
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId));
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+    }
+
+    // ---------------------------------------------------------------
+    // questions
+    // ---------------------------------------------------------------
+    // HONEST LIMITATION: Firestore rules can control WHO reads a
+    // document, but they cannot hide a single field inside a readable
+    // document. Any student who can read a question document can see
+    // ALL of its fields, including `correctIndex`. So these rules keep
+    // questions readable only by the exam owner / an admin, plus a
+    // student who has an attempt for that exam (in progress OR
+    // submitted — the submitted case keeps post-submit review working).
+    // The ExamRunner creates the attempt doc BEFORE it reads questions,
+    // and never renders correct answers before submit. For stronger
+    // protection, move answers into a separate `answers` collection
+    // readable only by owner/admin, and score server-side.
+    // Question docs must carry `examId` and `courseId` fields.
+    // ---------------------------------------------------------------
+    match /questions/{questionId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.get('instructorId', '') == request.auth.uid)
+        || (isSignedIn() && isCourseOwner(resource.data.get('courseId', '')))
+        || (isSignedIn() && hasAttempt(resource.data.examId));
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId));
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+    }
+
+    // ---------------------------------------------------------------
+    // examAttempts — id "{uid}_{examId}" for the active attempt
+    // ---------------------------------------------------------------
+    match /examAttempts/{attemptId} {
+      allow read: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid
+            || isAdmin()
+            || isCourseOwner(resource.data.courseId));
+      allow create: if isSignedIn()
+        && request.resource.data.studentId == request.auth.uid;
+      allow update: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid
+            || isAdmin()
+            || isCourseOwner(resource.data.courseId));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // assignments
+    // ---------------------------------------------------------------
+    match /assignments/{assignmentId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.get('instructorId', '') == request.auth.uid)
+        || (isSignedIn() && isEnrolled(resource.data.get('courseId', '')))
+        || isCoursePublished(resource.data.get('courseId', ''));
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId));
+      allow update, delete: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+    }
+
+    // ---------------------------------------------------------------
+    // submissions — a student's assignment work
+    // ---------------------------------------------------------------
+    match /submissions/{submissionId} {
+      allow read: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid
+            || isAdmin()
+            || isCourseOwner(resource.data.courseId));
+      allow create: if isSignedIn()
+        && request.resource.data.studentId == request.auth.uid;
+      // Grading / feedback is done by the course owner or an admin.
+      allow update: if isAdmin()
+        || (isSignedIn() && isCourseOwner(resource.data.courseId));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // certificates — issued by admin / course owner, read by the student
+    // ---------------------------------------------------------------
+    match /certificates/{certificateId} {
+      allow read: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid || isAdmin());
+      // Issued by admin / course owner, or by the student themself when
+      // they complete a course (the app only issues it at 100% progress).
+      allow create: if isAdmin()
+        || (isSignedIn() && isCourseOwner(request.resource.data.courseId))
+        || (isSignedIn() && request.resource.data.studentId == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // notifications — each user's own inbox
+    // ---------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+      // Admins/instructors notify others; anyone may notify themself
+      // (enrollment, course completion).
+      allow create: if isSignedIn()
+        && (isAdmin() || isInstructor()
+            || request.resource.data.userId == request.auth.uid);
+      allow update, delete: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // ---------------------------------------------------------------
+    // payments — students create their own payment record; only an
+    // admin may verify / change it (manual approval, no provider wired)
+    // ---------------------------------------------------------------
+    match /payments/{paymentId} {
+      allow read: if isSignedIn()
+        && (resource.data.studentId == request.auth.uid
+            || isAdmin()
+            || isCourseOwner(resource.data.courseId));
+      allow create: if isSignedIn()
+        && request.resource.data.studentId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // announcements — published ones are public
+    // ---------------------------------------------------------------
+    match /announcements/{announcementId} {
+      allow read: if resource.data.get('isPublished', false) == true || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------
+    // contactMessages — anyone may send one; only admins read them
+    // ---------------------------------------------------------------
+    match /contactMessages/{messageId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}
